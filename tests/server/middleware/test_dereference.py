@@ -1,6 +1,7 @@
 """Tests for DereferenceRefsMiddleware."""
 
 from enum import Enum
+from typing import Any
 
 import pydantic
 
@@ -16,6 +17,11 @@ class Color(Enum):
 class PaintRequest(pydantic.BaseModel):
     color: Color
     opacity: float = 1.0
+
+
+class Canvas(pydantic.BaseModel):
+    width: int
+    height: int
 
 
 class TestDereferenceRefsMiddleware:
@@ -173,3 +179,81 @@ class TestDereferenceRefsMiddleware:
         # original $ref and $defs rather than crashing the listing.
         anything = tools[0].input_schema
         assert anything["type"] == "object"
+
+    async def test_repeated_listings_reuse_dereferenced_schemas(self, monkeypatch):
+        """Unchanged tool schemas are dereferenced once, not on every listing."""
+        from fastmcp.server.middleware import dereference as dereference_module
+
+        dereference_module._dereference_schema_json.cache_clear()
+        original = dereference_module.dereference_refs
+        calls = 0
+
+        def counting_dereference_refs(schema: dict[str, Any]) -> dict[str, Any]:
+            nonlocal calls
+            calls += 1
+            return original(schema)
+
+        monkeypatch.setattr(
+            dereference_module, "dereference_refs", counting_dereference_refs
+        )
+
+        mcp = FastMCP("test", dereference_schemas=True)
+
+        @mcp.tool
+        def paint(request: PaintRequest) -> PaintRequest:
+            return request
+
+        async with Client(mcp) as client:
+            first = await client.list_tools()
+            calls_after_first = calls
+            second = await client.list_tools()
+
+        assert calls_after_first >= 1
+        assert calls == calls_after_first
+        assert second[0].input_schema == first[0].input_schema
+        assert "$defs" not in second[0].input_schema
+
+    async def test_new_schema_is_dereferenced_after_cache_fill(self):
+        """A schema that changes is dereferenced even if other schemas are cached."""
+        mcp = FastMCP("test", dereference_schemas=True)
+
+        @mcp.tool
+        def paint(request: PaintRequest) -> str:
+            return "ok"
+
+        async with Client(mcp) as client:
+            first = await client.list_tools()
+            assert "$defs" not in first[0].input_schema
+
+            @mcp.tool
+            def resize(canvas: Canvas) -> str:
+                return "ok"
+
+            second = await client.list_tools()
+
+        by_name = {t.name: t for t in second}
+        assert set(by_name) == {"paint", "resize"}
+        resize_schema = by_name["resize"].input_schema
+        assert "$defs" not in resize_schema
+        assert "$ref" not in str(resize_schema)
+        assert resize_schema["properties"]["canvas"]["properties"]["width"]["type"] == (
+            "integer"
+        )
+
+    async def test_cached_schema_is_copied_for_each_listing(self):
+        """Mutating a listed schema must not change later listings."""
+        from fastmcp.server.middleware import dereference as dereference_module
+
+        dereference_module._dereference_schema_json.cache_clear()
+        mcp = FastMCP("test", dereference_schemas=True)
+
+        @mcp.tool
+        def paint(request: PaintRequest) -> str:
+            return "ok"
+
+        async with Client(mcp) as client:
+            first = await client.list_tools()
+            first[0].input_schema["properties"]["request"]["description"] = "changed"
+            second = await client.list_tools()
+
+        assert "changed" not in str(second[0].input_schema)
